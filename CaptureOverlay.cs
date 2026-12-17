@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Text;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -31,30 +33,27 @@ namespace LocalShot
 
     sealed class CaptureOverlay : Form
     {
-        const int Grip = 7;
+        const int Grip = 8;
+        const int MinSide = 4;
+        const int Gap = 8;
+        const byte DimAlpha = 120;
 
         readonly List<Annotation> items = new List<Annotation>();
         readonly Panel bar = new Panel();
         readonly TextBox editor = new TextBox();
         readonly Font textFont;
         readonly Font stepFont;
-        readonly Button btnPen;
-        readonly Button btnArrow;
-        readonly Button btnLine;
-        readonly Button btnRect;
-        readonly Button btnText;
-        readonly Button btnStep;
-        readonly Button btnPixel;
-        readonly Button btnCopy;
-        readonly Button btnSave;
+        readonly Font labelFont;
+        readonly Dictionary<ToolKind, Button> toolButtons = new Dictionary<ToolKind, Button>();
         readonly ToolTip tips = new ToolTip();
-        readonly Timer savedTimer = new Timer();
 
-        Bitmap source;
-        Bitmap dimmed;
+        Snapshot shot;
+        Rectangle screenBounds;
+        Rectangle[] monitors = new Rectangle[0];
         Rectangle selection;
         Rectangle rubber;
         Rectangle startSelection;
+        Rectangle prevLive;
         Point dragStart;
         DragKind dragKind;
         int resizeMask;
@@ -64,22 +63,17 @@ namespace LocalShot
         bool dragging;
         bool acting;
         Annotation preview;
-        int lastEscapeTick;
         int lastEnterTick;
-        int lastUndoTick;
         int suppressCopyUntil;
-        Rectangle prevLive;
-        Point barAnchor;
-        IntPtr dimDc;
-        IntPtr srcDc;
-        IntPtr dimBmp;
-        IntPtr srcBmp;
-        IntPtr oldDim;
-        IntPtr oldSrc;
+
+        public event Action<string> Saved;
+        public event Action<string> Failed;
+        public event Action EditingChanged;
 
         public CaptureOverlay()
         {
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.Opaque, true);
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.Opaque, true);
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
@@ -88,9 +82,7 @@ namespace LocalShot
             TopMost = true;
             KeyPreview = true;
             AutoScaleMode = AutoScaleMode.None;
-            DoubleBuffered = true;
-            textFont = new Font("Segoe UI", 18f, FontStyle.Bold, GraphicsUnit.Pixel);
-            stepFont = new Font("Segoe UI", 14f, FontStyle.Bold, GraphicsUnit.Pixel);
+            Text = "LocalShot";
 
             float scale = 1f;
             using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
@@ -98,40 +90,37 @@ namespace LocalShot
                 if (g.DpiX > 96f)
                     scale = g.DpiX / 96f;
             }
+            textFont = new Font("Segoe UI", 18f, FontStyle.Bold, GraphicsUnit.Pixel);
+            stepFont = new Font("Segoe UI", 14f, FontStyle.Bold, GraphicsUnit.Pixel);
+            labelFont = new Font("Segoe UI", 12f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
 
-            btnPen = MakeIcon("pen.png", "Карандаш", scale, delegate { SetTool(ToolKind.Pen); });
-            btnArrow = MakeIcon("arrow.png", "Стрелка", scale, delegate { SetTool(ToolKind.Arrow); });
-            btnLine = MakeIcon("line.png", "Линия", scale, delegate { SetTool(ToolKind.Line); });
-            btnRect = MakeIcon("rect.png", "Рамка", scale, delegate { SetTool(ToolKind.Rect); });
-            btnText = MakeIcon("text.png", "Текст", scale, delegate { SetTool(ToolKind.Text); });
-            btnStep = MakeIcon("step.png", "Номер", scale, delegate { SetTool(ToolKind.Step); });
-            btnPixel = MakeIcon("pixel.png", "Пиксели", scale, delegate { SetTool(ToolKind.Pixel); });
-            btnCopy = MakeIcon("copy.png", "Копировать", scale, delegate { CopyAndClose(); });
-            btnSave = MakeIcon("save.png", "Сохранить", scale, delegate { Save(); });
-            Button btnCancel = MakeIcon("cancel.png", "Отмена", scale, delegate { CloseCapture(); });
-
-            bar.AutoSize = true;
-            bar.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            bar.BackColor = Color.FromArgb(32, 32, 32);
-            bar.Padding = new Padding(4);
-            bar.Visible = false;
             FlowLayoutPanel flow = new FlowLayoutPanel();
             flow.AutoSize = true;
             flow.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            flow.WrapContents = true;
-            flow.MaximumSize = new Size((int)(720 * scale), (int)(120 * scale));
-            flow.BackColor = bar.BackColor;
+            flow.WrapContents = false;
+            flow.BackColor = Color.FromArgb(32, 32, 32);
             flow.Margin = new Padding(0);
-            flow.Controls.Add(btnPen);
-            flow.Controls.Add(btnArrow);
-            flow.Controls.Add(btnLine);
-            flow.Controls.Add(btnRect);
-            flow.Controls.Add(btnText);
-            flow.Controls.Add(btnStep);
-            flow.Controls.Add(btnPixel);
-            flow.Controls.Add(btnCopy);
-            flow.Controls.Add(btnSave);
-            flow.Controls.Add(btnCancel);
+            flow.Controls.Add(ToolButton(ToolKind.Pen, "pen.png", "Карандаш", scale));
+            flow.Controls.Add(ToolButton(ToolKind.Arrow, "arrow.png", "Стрелка", scale));
+            flow.Controls.Add(ToolButton(ToolKind.Line, "line.png", "Линия", scale));
+            flow.Controls.Add(ToolButton(ToolKind.Rect, "rect.png", "Рамка", scale));
+            flow.Controls.Add(ToolButton(ToolKind.Text, "text.png", "Текст", scale));
+            flow.Controls.Add(ToolButton(ToolKind.Step, "step.png", "Номер", scale));
+            flow.Controls.Add(ToolButton(ToolKind.Pixel, "pixel.png", "Пиксели (скрыть)", scale));
+            Button undo = MakeButton(null, "Отменить (Ctrl+Z)", scale, delegate { Undo(); });
+            undo.Text = "↶";
+            undo.ForeColor = Color.White;
+            undo.Font = new Font("Segoe UI Symbol", 16f * scale, FontStyle.Bold, GraphicsUnit.Pixel);
+            flow.Controls.Add(undo);
+            flow.Controls.Add(MakeButton("copy.png", "Копировать (Enter, Ctrl+C)", scale, delegate { CopyAndClose(); }));
+            flow.Controls.Add(MakeButton("save.png", "Сохранить в «Изображения\\Screenshots» (Ctrl+S)", scale, delegate { SaveAndClose(); }));
+            flow.Controls.Add(MakeButton("cancel.png", "Закрыть (Esc)", scale, delegate { CloseCapture(); }));
+
+            bar.AutoSize = true;
+            bar.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            bar.BackColor = flow.BackColor;
+            bar.Padding = new Padding(4);
+            bar.Visible = false;
             bar.Controls.Add(flow);
             Controls.Add(bar);
 
@@ -141,47 +130,16 @@ namespace LocalShot
             editor.BackColor = Color.FromArgb(20, 20, 20);
             editor.ForeColor = Color.White;
             editor.Width = 240;
-            editor.Height = 36;
             editor.KeyDown += EditorKeyDown;
+            editor.VisibleChanged += delegate
+            {
+                Action handler = EditingChanged;
+                if (handler != null)
+                    handler();
+            };
             Controls.Add(editor);
 
-            savedTimer.Interval = 1200;
-            savedTimer.Tick += delegate
-            {
-                savedTimer.Stop();
-                tips.SetToolTip(btnSave, "Сохранить");
-            };
-
             Bounds = SystemInformation.VirtualScreen;
-        }
-
-        public void Open()
-        {
-            if (Visible || acting)
-                return;
-            DisposeBitmaps();
-            if (!GrabScreen())
-                return;
-            items.Clear();
-            preview = null;
-            hasSelection = false;
-            dragging = false;
-            dragKind = DragKind.None;
-            nextStep = 1;
-            tool = ToolKind.None;
-            Highlight();
-            editor.Visible = false;
-            editor.Text = "";
-            bar.Visible = false;
-            Bounds = SystemInformation.VirtualScreen;
-            Show();
-            Bounds = SystemInformation.VirtualScreen;
-            TopMost = true;
-            Activate();
-            Focus();
-            prevLive = Rectangle.Empty;
-            SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040);
-            Invalidate();
         }
 
         public bool IsEditingText
@@ -189,26 +147,149 @@ namespace LocalShot
             get { return editor.Visible; }
         }
 
+        public void Open()
+        {
+            if (Visible || acting)
+                return;
+            Rectangle screen = SystemInformation.VirtualScreen;
+            Snapshot fresh = Snapshot.Capture(screen, DimAlpha);
+            if (fresh == null)
+            {
+                RaiseFailed("Не удалось снять экран");
+                return;
+            }
+            ReleaseSnapshot();
+            shot = fresh;
+            screenBounds = screen;
+            monitors = MonitorRects(screen);
+
+            ClearItems();
+            preview = null;
+            hasSelection = false;
+            dragging = false;
+            dragKind = DragKind.None;
+            prevLive = Rectangle.Empty;
+            tool = ToolKind.None;
+            Highlight();
+            editor.Visible = false;
+            editor.Text = "";
+            bar.Visible = false;
+            Cursor = Cursors.Cross;
+
+            Bounds = screen;
+            Show();
+            SetWindowPos(Handle, HwndTopmost, screen.X, screen.Y, screen.Width, screen.Height, SwpShowWindow);
+            ForceForeground(Handle);
+            Activate();
+            Focus();
+        }
+
+        // ---------- Клавиши: приходят из хука (HandleKey) или, если хука нет, через KeyDown ----------
+
+        public void HandleKey(HookKey key)
+        {
+            if (!Visible)
+                return;
+            switch (key)
+            {
+                case HookKey.Escape:
+                    DoEscape();
+                    break;
+                case HookKey.Enter:
+                    DoEnter();
+                    break;
+                case HookKey.Undo:
+                    if (!editor.Visible)
+                        Undo();
+                    break;
+                case HookKey.Copy:
+                    if (!editor.Visible)
+                        CopyAndClose();
+                    break;
+                case HookKey.Save:
+                    if (!editor.Visible)
+                        SaveAndClose();
+                    break;
+            }
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            HookKey key;
+            bool handled = true;
+            if (e.KeyCode == Keys.Escape && !e.Control && !e.Alt)
+                key = HookKey.Escape;
+            else if (e.KeyCode == Keys.Enter && !e.Control && !e.Alt)
+                key = HookKey.Enter;
+            else if (e.Control && !e.Shift && !e.Alt && e.KeyCode == Keys.Z && !editor.Visible)
+                key = HookKey.Undo;
+            else if (e.Control && !e.Shift && !e.Alt && e.KeyCode == Keys.C && !editor.Visible)
+                key = HookKey.Copy;
+            else if (e.Control && !e.Shift && !e.Alt && e.KeyCode == Keys.S && !editor.Visible)
+                key = HookKey.Save;
+            else
+            {
+                key = HookKey.Print;
+                handled = false;
+            }
+            if (handled)
+            {
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                HandleKey(key);
+                return;
+            }
+            base.OnKeyDown(e);
+        }
+
+        void DoEscape()
+        {
+            if (editor.Visible)
+            {
+                CancelText();
+                return;
+            }
+            if (dragging && dragKind == DragKind.Shape)
+            {
+                CancelShape();
+                return;
+            }
+            CloseCapture();
+        }
+
+        void DoEnter()
+        {
+            if (acting)
+                return;
+            int now = Environment.TickCount;
+            if (unchecked(now - lastEnterTick) < 60)
+                return;
+            lastEnterTick = now;
+            if (editor.Visible)
+            {
+                CommitText();
+                suppressCopyUntil = Environment.TickCount + 400;
+                return;
+            }
+            if (unchecked(Environment.TickCount - suppressCopyUntil) < 0)
+                return;
+            CopyAndClose();
+        }
+
         public void Undo()
         {
-            int now = Environment.TickCount;
-            if (unchecked(now - lastUndoTick) < 40)
-                return;
-            lastUndoTick = now;
             if (!Visible || editor.Visible)
                 return;
             if (dragging && dragKind == DragKind.Shape)
             {
-                dragging = false;
-                preview = null;
-                dragKind = DragKind.None;
-                Touch(Rectangle.Empty);
-                prevLive = Rectangle.Empty;
+                CancelShape();
                 return;
             }
             if (items.Count == 0)
                 return;
+            Annotation last = items[items.Count - 1];
             items.RemoveAt(items.Count - 1);
+            last.Release();
             int maxStep = 0;
             for (int i = 0; i < items.Count; i++)
             {
@@ -221,49 +302,18 @@ namespace LocalShot
                 Repaint(selection);
         }
 
-        public void DoEscape()
+        void CancelShape()
         {
-            int now = Environment.TickCount;
-            if (unchecked(now - lastEscapeTick) < 60)
-                return;
-            lastEscapeTick = now;
-            if (!Visible)
-                return;
-            if (editor.Visible)
-            {
-                CancelText();
-                return;
-            }
-            if (dragging && dragKind == DragKind.Shape)
-            {
-                dragging = false;
-                preview = null;
-                dragKind = DragKind.None;
-                Touch(Rectangle.Empty);
-                prevLive = Rectangle.Empty;
-                return;
-            }
-            CloseCapture();
+            dragging = false;
+            if (preview != null)
+                preview.Release();
+            preview = null;
+            dragKind = DragKind.None;
+            Touch(Rectangle.Empty);
+            prevLive = Rectangle.Empty;
         }
 
-        public void DoEnter()
-        {
-            int now = Environment.TickCount;
-            if (unchecked(now - lastEnterTick) < 60)
-                return;
-            lastEnterTick = now;
-            if (!Visible || acting)
-                return;
-            if (editor.Visible)
-            {
-                CommitText();
-                suppressCopyUntil = Environment.TickCount + 500;
-                return;
-            }
-            if (unchecked(Environment.TickCount - suppressCopyUntil) < 0)
-                return;
-            CopyAndClose();
-        }
+        // ---------- Окно ----------
 
         protected override void OnPaintBackground(PaintEventArgs e)
         {
@@ -281,10 +331,18 @@ namespace LocalShot
             get
             {
                 CreateParams cp = base.CreateParams;
-                cp.ExStyle |= 0x00000008;
-                cp.ExStyle |= 0x00000080;
+                cp.ExStyle |= 0x00000008; // WS_EX_TOPMOST
+                cp.ExStyle |= 0x00000080; // WS_EX_TOOLWINDOW: не в Alt+Tab и не на панели задач
                 return cp;
             }
+        }
+
+        protected override void OnDeactivate(EventArgs e)
+        {
+            base.OnDeactivate(e);
+            // Кто-то перехватил фокус (уведомление, другое «поверх всех»): возвращаем окно наверх.
+            if (Visible && !acting)
+                SetWindowPos(Handle, HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -300,62 +358,48 @@ namespace LocalShot
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
-            DisposeBitmaps();
+            ClearItems();
+            ReleaseSnapshot();
             base.OnFormClosed(e);
         }
 
-        protected override void OnKeyDown(KeyEventArgs e)
-        {
-            if (e.Control && e.KeyCode == Keys.Z)
-            {
-                Undo();
-                e.Handled = true;
-                e.SuppressKeyPress = true;
-                return;
-            }
-            if (e.KeyCode == Keys.Escape)
-            {
-                DoEscape();
-                e.Handled = true;
-                e.SuppressKeyPress = true;
-                return;
-            }
-            if (e.KeyCode == Keys.Enter && !editor.Visible)
-            {
-                DoEnter();
-                e.Handled = true;
-                e.SuppressKeyPress = true;
-                return;
-            }
-            base.OnKeyDown(e);
-        }
+        // ---------- Мышь ----------
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
-            if (e.Button != MouseButtons.Left || source == null)
+            if (shot == null)
+                return;
+            if (e.Button == MouseButtons.Right)
             {
-                base.OnMouseDown(e);
+                if (dragging && dragKind == DragKind.Shape)
+                    CancelShape();
+                else if (!dragging && !hasSelection)
+                    CloseCapture();
                 return;
             }
+            if (e.Button != MouseButtons.Left)
+                return;
             if (!editor.Focused)
                 Focus();
             Point p = ClampClient(e.Location);
-            int edge = hasSelection ? EdgeAt(p) : 0;
+            int edge = hasSelection && tool == ToolKind.None ? EdgeAt(p) : 0;
             bool inside = hasSelection && (selection.Contains(p) || edge != 0);
 
             if (!inside)
             {
+                // С выбранным инструментом клик мимо области ничего не стирает.
+                if (hasSelection && tool != ToolKind.None)
+                    return;
                 if (editor.Visible)
                     CancelText();
                 if (hasSelection)
-                    prevLive = selection;
+                    prevLive = Decorated(selection);
                 dragKind = DragKind.Select;
                 dragStart = p;
                 dragging = true;
-                Cursor = Cursors.Cross;
                 hasSelection = false;
                 rubber = new Rectangle(p.X, p.Y, 0, 0);
-                items.Clear();
+                ClearItems();
                 preview = null;
                 nextStep = 1;
                 bar.Visible = false;
@@ -370,6 +414,7 @@ namespace LocalShot
                 dragging = true;
                 resizeMask = edge;
                 dragKind = edge != 0 ? DragKind.Resize : DragKind.Move;
+                bar.Visible = false;
                 return;
             }
 
@@ -393,7 +438,6 @@ namespace LocalShot
                 CommitText();
             dragKind = DragKind.Shape;
             dragStart = RectUtil.ClampPoint(p, selection);
-            startSelection = selection;
             dragging = true;
             if (tool == ToolKind.Pen)
             {
@@ -411,33 +455,30 @@ namespace LocalShot
             if (!dragging)
             {
                 UpdateCursor(p);
-                base.OnMouseMove(e);
                 return;
             }
             if (dragKind == DragKind.Select)
             {
                 rubber = RectUtil.Clamp(RectUtil.FromPoints(dragStart, p), ClientSize);
-                Touch(rubber);
+                Touch(Decorated(rubber));
             }
             else if (dragKind == DragKind.Move)
             {
-                int dx = p.X - dragStart.X;
-                int dy = p.Y - dragStart.Y;
                 selection = RectUtil.ClampMove(new Rectangle(
-                    startSelection.X + dx,
-                    startSelection.Y + dy,
+                    startSelection.X + p.X - dragStart.X,
+                    startSelection.Y + p.Y - dragStart.Y,
                     startSelection.Width,
                     startSelection.Height), ClientSize);
-                barAnchor = p;
-                PositionBar();
-                Touch(selection);
+                Touch(Decorated(selection));
             }
             else if (dragKind == DragKind.Resize)
             {
-                selection = RectUtil.Clamp(ResizeRect(startSelection, p, resizeMask), ClientSize);
-                barAnchor = p;
-                PositionBar();
-                Touch(selection);
+                Rectangle next = RectUtil.Clamp(ResizeRect(startSelection, p, resizeMask), ClientSize);
+                if (next.Width >= MinSide && next.Height >= MinSide)
+                {
+                    selection = next;
+                    Touch(Decorated(selection));
+                }
             }
             else if (dragKind == DragKind.Shape)
             {
@@ -456,6 +497,8 @@ namespace LocalShot
                 }
                 else
                 {
+                    if (preview != null)
+                        preview.Release();
                     preview = new ShapeAnnotation(ShapeOf(tool), dragStart, end);
                     Touch(RectUtil.FromPoints(dragStart, end));
                 }
@@ -464,48 +507,53 @@ namespace LocalShot
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
-            if (!dragging)
-            {
-                base.OnMouseUp(e);
+            if (!dragging || e.Button != MouseButtons.Left)
                 return;
-            }
             dragging = false;
             if (dragKind == DragKind.Select)
             {
                 Rectangle r = RectUtil.Clamp(RectUtil.FromPoints(dragStart, ClampClient(e.Location)), ClientSize);
-                if (r.Width >= 4 && r.Height >= 4)
+                if (r.Width < MinSide || r.Height < MinSide)
                 {
-                    selection = r;
-                    hasSelection = true;
-                    barAnchor = ClampClient(e.Location);
-                    PositionBar();
+                    // Просто клик без протяжки — снимок всего монитора под курсором.
+                    r = MonitorAt(ClampClient(e.Location));
                 }
-                else
-                {
-                    hasSelection = false;
-                    bar.Visible = false;
-                }
+                selection = r;
+                hasSelection = true;
+                Touch(Decorated(selection));
+                PositionBar();
             }
-            else if (dragKind == DragKind.Shape && preview != null && preview.IsBigEnough())
+            else if (dragKind == DragKind.Move || dragKind == DragKind.Resize)
             {
-                items.Add(preview);
+                Touch(Decorated(selection));
+                PositionBar();
+            }
+            else if (dragKind == DragKind.Shape)
+            {
+                if (preview != null && preview.IsBigEnough())
+                    items.Add(preview);
+                else if (preview != null)
+                    preview.Release();
+                preview = null;
+                Touch(Rectangle.Empty);
             }
             preview = null;
             dragKind = DragKind.None;
-            Touch(hasSelection ? selection : Rectangle.Empty);
             prevLive = Rectangle.Empty;
             UpdateCursor(ClampClient(e.Location));
         }
 
+        // ---------- Отрисовка ----------
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
-            if (source == null || dimmed == null)
+            Rectangle clip = e.ClipRectangle;
+            if (shot == null)
             {
                 g.Clear(Color.Black);
                 return;
             }
-            Rectangle clip = e.ClipRectangle;
             Rectangle region;
             bool show;
             if (dragging && dragKind == DragKind.Select)
@@ -519,65 +567,108 @@ namespace LocalShot
                 show = hasSelection && region.Width > 1 && region.Height > 1;
             }
 
-            bool blitted = false;
-            if (dimDc != IntPtr.Zero && srcDc != IntPtr.Zero && clip.Width > 0 && clip.Height > 0)
+            IntPtr hdc = g.GetHdc();
+            try
             {
-                IntPtr hdc = g.GetHdc();
-                try
-                {
-                    BitBlt(hdc, clip.X, clip.Y, clip.Width, clip.Height, dimDc, clip.X, clip.Y, 0x00CC0020);
-                    if (show)
-                    {
-                        Rectangle inter = Rectangle.Intersect(clip, region);
-                        if (inter.Width > 0 && inter.Height > 0)
-                            BitBlt(hdc, inter.X, inter.Y, inter.Width, inter.Height, srcDc, inter.X, inter.Y, 0x00CC0020);
-                    }
-                    blitted = true;
-                }
-                finally
-                {
-                    g.ReleaseHdc(hdc);
-                }
-            }
-            if (!blitted)
-            {
-                g.CompositingMode = CompositingMode.SourceCopy;
-                g.InterpolationMode = InterpolationMode.NearestNeighbor;
-                g.DrawImage(dimmed, clip, clip, GraphicsUnit.Pixel);
+                BitBlt(hdc, clip.X, clip.Y, clip.Width, clip.Height, shot.DimmedDc, clip.X, clip.Y, SrcCopy);
                 if (show)
                 {
                     Rectangle inter = Rectangle.Intersect(clip, region);
                     if (inter.Width > 0 && inter.Height > 0)
-                        g.DrawImage(source, inter, inter, GraphicsUnit.Pixel);
+                        BitBlt(hdc, inter.X, inter.Y, inter.Width, inter.Height, shot.SourceDc, inter.X, inter.Y, SrcCopy);
                 }
-                g.CompositingMode = CompositingMode.SourceOver;
             }
-            if (!show && preview == null)
+            finally
+            {
+                g.ReleaseHdc(hdc);
+            }
+            if (!show)
                 return;
 
+            g.SetClip(region, CombineMode.Intersect);
+            DrawList(g);
+            if (preview != null)
+                preview.Draw(g, shot);
+            g.ResetClip();
             g.SetClip(clip);
-            if (show)
+
+            Rectangle border = region;
+            border.Width -= 1;
+            border.Height -= 1;
+            using (Pen black = new Pen(Color.Black, 1f))
+            using (Pen white = new Pen(Color.White, 1f))
             {
-                g.SetClip(region, CombineMode.Intersect);
-                DrawList(g, source);
-                g.SetClip(clip);
-                Rectangle border = region;
-                if (border.Width > 1)
-                    border.Width -= 1;
-                if (border.Height > 1)
-                    border.Height -= 1;
-                using (Pen black = new Pen(Color.Black, 1f))
-                using (Pen white = new Pen(Color.White, 1f))
+                g.DrawRectangle(black, border);
+                Rectangle inner = border;
+                inner.Inflate(-1, -1);
+                if (inner.Width > 0 && inner.Height > 0)
+                    g.DrawRectangle(white, inner);
+                if (tool == ToolKind.None && !(dragging && dragKind == DragKind.Select))
                 {
-                    g.DrawRectangle(black, border);
-                    Rectangle inner = border;
-                    inner.Inflate(-1, -1);
-                    if (inner.Width > 0 && inner.Height > 0)
-                        g.DrawRectangle(white, inner);
+                    foreach (Point corner in Corners(region))
+                    {
+                        Rectangle knob = new Rectangle(corner.X - 3, corner.Y - 3, 7, 7);
+                        g.FillRectangle(Brushes.White, knob);
+                        g.DrawRectangle(black, knob);
+                    }
                 }
             }
-            if (preview != null)
-                preview.Draw(g, source);
+            DrawSizeLabel(g, region);
+        }
+
+        void DrawSizeLabel(Graphics g, Rectangle region)
+        {
+            Rectangle box = LabelRect(region);
+            using (Brush back = new SolidBrush(Color.FromArgb(200, 20, 20, 20)))
+                g.FillRectangle(back, box);
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            TextRenderer.DrawText(g, SizeText(region), labelFont, box, Color.White,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+
+        static string SizeText(Rectangle r)
+        {
+            return r.Width + " × " + r.Height;
+        }
+
+        Rectangle LabelRect(Rectangle region)
+        {
+            Size text = TextRenderer.MeasureText("00000 × 00000", labelFont, Size.Empty, TextFormatFlags.NoPadding);
+            int w = text.Width + 10;
+            int h = text.Height + 4;
+            Rectangle monitor = MonitorFor(region);
+            int x = region.Left;
+            int y = region.Top - h - 4;
+            if (y < monitor.Top)
+                y = region.Top + 4;
+            if (y < monitor.Top)
+                y = monitor.Top + 4;
+            if (x < monitor.Left)
+                x = monitor.Left + 4;
+            if (x + w > monitor.Right)
+                x = monitor.Right - w - 4;
+            return new Rectangle(x, y, w, h);
+        }
+
+        static Point[] Corners(Rectangle r)
+        {
+            return new Point[]
+            {
+                new Point(r.Left, r.Top),
+                new Point(r.Right - 1, r.Top),
+                new Point(r.Left, r.Bottom - 1),
+                new Point(r.Right - 1, r.Bottom - 1)
+            };
+        }
+
+        // Область рамки вместе с ручками и подписью размера — всё, что нужно перерисовать.
+        Rectangle Decorated(Rectangle r)
+        {
+            if (r.Width <= 0 || r.Height <= 0)
+                return r;
+            Rectangle area = r;
+            area.Inflate(6, 6);
+            return Rectangle.Union(area, LabelRect(r));
         }
 
         void Touch(Rectangle area)
@@ -599,172 +690,119 @@ namespace LocalShot
 
         void Repaint(Rectangle area)
         {
-            area.Inflate(32, 32);
+            area.Inflate(24, 24);
             area = Rectangle.Intersect(area, ClientRectangle);
-            if (area.Width <= 0 || area.Height <= 0)
-                return;
-            Invalidate(area);
-            Update();
+            if (area.Width > 0 && area.Height > 0)
+                Invalidate(area);
         }
 
-        void DrawList(Graphics g, Bitmap image)
+        void DrawList(Graphics g)
         {
             for (int i = 0; i < items.Count; i++)
             {
-                if (items[i] is ShapeAnnotation && ((ShapeAnnotation)items[i]).Kind == ShapeKind.Pixel)
-                    items[i].Draw(g, image);
+                ShapeAnnotation shape = items[i] as ShapeAnnotation;
+                if (shape != null && shape.Kind == ShapeKind.Pixel)
+                    shape.Draw(g, shot);
             }
             for (int i = 0; i < items.Count; i++)
             {
                 ShapeAnnotation shape = items[i] as ShapeAnnotation;
                 if (shape != null && shape.Kind == ShapeKind.Pixel)
                     continue;
-                items[i].Draw(g, image);
+                items[i].Draw(g, shot);
             }
         }
 
-        bool GrabScreen()
-        {
-            Rectangle screen = SystemInformation.VirtualScreen;
-            if (screen.Width < 2 || screen.Height < 2)
-                return false;
-            Bitmap fresh = new Bitmap(screen.Width, screen.Height);
-            try
-            {
-                using (Graphics g = Graphics.FromImage(fresh))
-                {
-                    g.CopyFromScreen(screen.Left, screen.Top, 0, 0, screen.Size, CopyPixelOperation.SourceCopy);
-                }
-            }
-            catch
-            {
-                fresh.Dispose();
-                return false;
-            }
-            Bitmap dark = new Bitmap(fresh.Width, fresh.Height);
-            using (Graphics g = Graphics.FromImage(dark))
-            {
-                g.DrawImageUnscaled(fresh, 0, 0);
-                using (Brush shade = new SolidBrush(Color.FromArgb(140, 0, 0, 0)))
-                    g.FillRectangle(shade, 0, 0, dark.Width, dark.Height);
-            }
-            source = fresh;
-            dimmed = dark;
-            BuildFastBuffers();
-            return true;
-        }
-
-        void BuildFastBuffers()
-        {
-            FreeFastBuffers();
-            try
-            {
-                IntPtr screen = GetDC(IntPtr.Zero);
-                dimDc = CreateCompatibleDC(screen);
-                srcDc = CreateCompatibleDC(screen);
-                ReleaseDC(IntPtr.Zero, screen);
-                dimBmp = dimmed.GetHbitmap();
-                srcBmp = source.GetHbitmap();
-                oldDim = SelectObject(dimDc, dimBmp);
-                oldSrc = SelectObject(srcDc, srcBmp);
-            }
-            catch
-            {
-                FreeFastBuffers();
-            }
-        }
-
-        void FreeFastBuffers()
-        {
-            if (dimDc != IntPtr.Zero)
-            {
-                SelectObject(dimDc, oldDim);
-                DeleteObject(dimBmp);
-                DeleteDC(dimDc);
-                dimDc = IntPtr.Zero;
-                dimBmp = IntPtr.Zero;
-            }
-            if (srcDc != IntPtr.Zero)
-            {
-                SelectObject(srcDc, oldSrc);
-                DeleteObject(srcBmp);
-                DeleteDC(srcDc);
-                srcDc = IntPtr.Zero;
-                srcBmp = IntPtr.Zero;
-            }
-        }
-
-        void CopyAndClose()
-        {
-            if (!hasSelection || source == null || acting)
-                return;
-            if (editor.Visible)
-                CommitText();
-            acting = true;
-            Bitmap shot = null;
-            try
-            {
-                shot = Render();
-                if (shot != null && ClipboardImage.TryCopy(shot))
-                    CloseCapture();
-            }
-            catch
-            {
-            }
-            finally
-            {
-                if (shot != null)
-                    shot.Dispose();
-                acting = false;
-            }
-        }
-
-        void Save()
-        {
-            if (!hasSelection || source == null || acting)
-                return;
-            if (editor.Visible)
-                CommitText();
-            acting = true;
-            Bitmap shot = null;
-            try
-            {
-                shot = Render();
-                if (shot == null)
-                    return;
-                ClipboardImage.SavePng(shot);
-                tips.SetToolTip(btnSave, "Сохранено");
-                savedTimer.Stop();
-                savedTimer.Start();
-            }
-            catch
-            {
-                tips.SetToolTip(btnSave, "Ошибка");
-                savedTimer.Stop();
-                savedTimer.Start();
-            }
-            finally
-            {
-                if (shot != null)
-                    shot.Dispose();
-                acting = false;
-            }
-        }
+        // ---------- Действия ----------
 
         Bitmap Render()
         {
-            Rectangle region = RectUtil.Clamp(selection, source.Size);
+            Rectangle region = RectUtil.Clamp(selection, shot.Size);
             if (region.Width < 1 || region.Height < 1)
                 return null;
-            Bitmap shot = new Bitmap(region.Width, region.Height);
-            using (Graphics g = Graphics.FromImage(shot))
+            Bitmap source = shot.Bitmap;
+            if (source == null)
+                return null;
+            Bitmap result = new Bitmap(region.Width, region.Height);
+            using (Graphics g = Graphics.FromImage(result))
             {
                 g.DrawImage(source, new Rectangle(0, 0, region.Width, region.Height), region, GraphicsUnit.Pixel);
                 g.TranslateTransform(-region.X, -region.Y);
                 g.SetClip(region);
-                DrawList(g, source);
+                DrawList(g);
             }
-            return shot;
+            return result;
+        }
+
+        void CopyAndClose()
+        {
+            if (!hasSelection || shot == null || acting)
+                return;
+            if (editor.Visible)
+                CommitText();
+            acting = true;
+            Bitmap image = null;
+            try
+            {
+                image = Render();
+                if (image == null)
+                    return;
+                // Окно прячем сразу, кодирование PNG и запись в буфер идут уже после.
+                CloseCapture();
+                if (!ClipboardImage.SetImage(image, Handle))
+                    RaiseFailed("Не удалось положить снимок в буфер обмена");
+            }
+            catch (Exception ex)
+            {
+                Log.Write("Copy: " + ex);
+                RaiseFailed("Ошибка копирования: " + ex.Message);
+            }
+            finally
+            {
+                if (image != null)
+                    image.Dispose();
+                acting = false;
+            }
+        }
+
+        void SaveAndClose()
+        {
+            if (!hasSelection || shot == null || acting)
+                return;
+            if (editor.Visible)
+                CommitText();
+            acting = true;
+            Bitmap image = null;
+            try
+            {
+                image = Render();
+                if (image == null)
+                    return;
+                CloseCapture();
+                string path = ClipboardImage.SavePng(image);
+                Action<string> handler = Saved;
+                if (handler != null)
+                    handler(path);
+            }
+            catch (Exception ex)
+            {
+                Log.Write("Save: " + ex);
+                RaiseFailed("Не удалось сохранить: " + ex.Message);
+            }
+            finally
+            {
+                if (image != null)
+                    image.Dispose();
+                acting = false;
+            }
+        }
+
+        void RaiseFailed(string message)
+        {
+            Log.Write(message);
+            Action<string> handler = Failed;
+            if (handler != null)
+                handler(message);
         }
 
         void CloseCapture()
@@ -776,36 +814,36 @@ namespace LocalShot
             dragging = false;
             dragKind = DragKind.None;
             preview = null;
-            items.Clear();
             prevLive = Rectangle.Empty;
             Hide();
-            DisposeBitmaps();
+            ClearItems();
+            ReleaseSnapshot();
         }
 
-        void DisposeBitmaps()
+        void ClearItems()
         {
-            FreeFastBuffers();
-            if (source != null)
+            for (int i = 0; i < items.Count; i++)
+                items[i].Release();
+            items.Clear();
+        }
+
+        void ReleaseSnapshot()
+        {
+            if (shot != null)
             {
-                source.Dispose();
-                source = null;
-            }
-            if (dimmed != null)
-            {
-                dimmed.Dispose();
-                dimmed = null;
+                shot.Dispose();
+                shot = null;
             }
         }
+
+        // ---------- Текст ----------
 
         void BeginText(Point p)
         {
             if (editor.Visible)
                 CommitText();
             int room = selection.Right - p.X;
-            if (room < 40)
-                room = 40;
-            if (room > 320)
-                room = 320;
+            room = Math.Max(60, Math.Min(360, room));
             editor.Width = room;
             editor.Location = p;
             editor.Text = "";
@@ -840,7 +878,7 @@ namespace LocalShot
         {
             if (e.KeyCode == Keys.Enter)
             {
-                CommitText();
+                DoEnter();
                 e.Handled = true;
                 e.SuppressKeyPress = true;
             }
@@ -852,35 +890,28 @@ namespace LocalShot
             }
         }
 
+        // ---------- Панель кнопок ----------
+
         void SetTool(ToolKind next)
         {
-            if (tool == next)
-                tool = ToolKind.None;
-            else
-                tool = next;
+            tool = tool == next ? ToolKind.None : next;
             if (tool != ToolKind.Text && editor.Visible)
                 CommitText();
             Highlight();
             Cursor = tool == ToolKind.None ? Cursors.Default : Cursors.Cross;
+            if (hasSelection)
+                Repaint(Decorated(selection));
             Focus();
         }
 
         void Highlight()
         {
-            PaintButton(btnPen, tool == ToolKind.Pen);
-            PaintButton(btnArrow, tool == ToolKind.Arrow);
-            PaintButton(btnLine, tool == ToolKind.Line);
-            PaintButton(btnRect, tool == ToolKind.Rect);
-            PaintButton(btnText, tool == ToolKind.Text);
-            PaintButton(btnStep, tool == ToolKind.Step);
-            PaintButton(btnPixel, tool == ToolKind.Pixel);
+            foreach (KeyValuePair<ToolKind, Button> pair in toolButtons)
+                pair.Value.BackColor = pair.Key == tool ? Color.FromArgb(196, 69, 54) : Color.FromArgb(58, 58, 58);
         }
 
-        static void PaintButton(Button button, bool active)
-        {
-            button.BackColor = active ? Color.FromArgb(196, 69, 54) : Color.FromArgb(58, 58, 58);
-        }
-
+        // Панель кладётся снаружи выделения, только если целиком помещается на том же мониторе.
+        // Иначе (выделен весь экран или почти весь) — внутрь, в правый нижний угол видимой части.
         void PositionBar()
         {
             if (!hasSelection)
@@ -888,73 +919,102 @@ namespace LocalShot
                 bar.Visible = false;
                 return;
             }
-            bar.Visible = true;
-            bar.BringToFront();
             Size size = bar.PreferredSize;
-            if (size.Width < 10)
-                size = bar.Size;
-            int gap = 10;
-            Rectangle screen = ClientRectangle;
+            Rectangle monitor = MonitorFor(selection);
+            Rectangle sel = selection;
+
             Point[] outside = new Point[]
             {
-                new Point(barAnchor.X - size.Width / 2, selection.Bottom + gap),
-                new Point(barAnchor.X - size.Width / 2, selection.Top - size.Height - gap),
-                new Point(selection.Right + gap, barAnchor.Y - size.Height / 2),
-                new Point(selection.Left - size.Width - gap, barAnchor.Y - size.Height / 2)
+                new Point(sel.Right - size.Width, sel.Bottom + Gap),
+                new Point(sel.Right - size.Width, sel.Top - size.Height - Gap),
+                new Point(sel.Right + Gap, sel.Bottom - size.Height),
+                new Point(sel.Left - size.Width - Gap, sel.Bottom - size.Height)
             };
             for (int i = 0; i < outside.Length; i++)
             {
-                Point spot = ClampTo(outside[i], size, screen);
+                Point spot = outside[i];
+                if (i < 2)
+                    spot.X = Clamp(spot.X, monitor.Left + Gap, monitor.Right - size.Width - Gap);
+                else
+                    spot.Y = Clamp(spot.Y, monitor.Top + Gap, monitor.Bottom - size.Height - Gap);
                 Rectangle box = new Rectangle(spot, size);
-                if (Fits(box, screen) && !selection.IntersectsWith(box) && !box.Contains(barAnchor))
+                if (monitor.Contains(box) && !box.IntersectsWith(sel))
                 {
-                    bar.Location = spot;
+                    ShowBar(spot);
                     return;
                 }
             }
 
-            int innerX = barAnchor.X + 14;
-            int innerY = barAnchor.Y + 14;
-            if (innerX + size.Width > selection.Right - 8)
-                innerX = barAnchor.X - size.Width - 14;
-            if (innerY + size.Height > selection.Bottom - 8)
-                innerY = barAnchor.Y - size.Height - 14;
-            int minX = selection.Left + 8;
-            int minY = selection.Top + 8;
-            int maxX = selection.Right - size.Width - 8;
-            int maxY = selection.Bottom - size.Height - 8;
-            if (maxX < minX)
-                innerX = selection.Left + Math.Max(0, (selection.Width - size.Width) / 2);
-            else
-                innerX = Math.Max(minX, Math.Min(maxX, innerX));
-            if (maxY < minY)
-                innerY = selection.Top + Math.Max(0, (selection.Height - size.Height) / 2);
-            else
-                innerY = Math.Max(minY, Math.Min(maxY, innerY));
-            bar.Location = new Point(innerX, innerY);
+            Rectangle visible = Rectangle.Intersect(sel, monitor);
+            if (visible.Width <= 0 || visible.Height <= 0)
+                visible = monitor;
+            int x = visible.Right - size.Width - Gap * 2;
+            int y = visible.Bottom - size.Height - Gap * 2;
+            x = Clamp(x, visible.Left + Gap, visible.Right - size.Width - Gap);
+            y = Clamp(y, visible.Top + Gap, visible.Bottom - size.Height - Gap);
+            x = Clamp(x, monitor.Left, monitor.Right - size.Width);
+            y = Clamp(y, monitor.Top, monitor.Bottom - size.Height);
+            ShowBar(new Point(x, y));
         }
 
-        static bool Fits(Rectangle box, Rectangle screen)
+        void ShowBar(Point location)
         {
-            return box.Left >= screen.Left && box.Top >= screen.Top
-                && box.Right <= screen.Right && box.Bottom <= screen.Bottom
-                && box.Width > 0 && box.Height > 0;
+            bar.Location = location;
+            bar.Visible = true;
+            bar.BringToFront();
         }
 
-        static Point ClampTo(Point origin, Size size, Rectangle screen)
+        static int Clamp(int value, int min, int max)
         {
-            int x = origin.X;
-            int y = origin.Y;
-            if (x < screen.Left)
-                x = screen.Left;
-            if (y < screen.Top)
-                y = screen.Top;
-            if (x + size.Width > screen.Right)
-                x = screen.Right - size.Width;
-            if (y + size.Height > screen.Bottom)
-                y = screen.Bottom - size.Height;
-            return new Point(x, y);
+            if (max < min)
+                return min;
+            return Math.Max(min, Math.Min(max, value));
         }
+
+        // ---------- Мониторы (в координатах окна) ----------
+
+        static Rectangle[] MonitorRects(Rectangle virtualScreen)
+        {
+            Screen[] screens = Screen.AllScreens;
+            Rectangle[] result = new Rectangle[screens.Length];
+            for (int i = 0; i < screens.Length; i++)
+            {
+                Rectangle b = screens[i].Bounds;
+                result[i] = new Rectangle(b.X - virtualScreen.X, b.Y - virtualScreen.Y, b.Width, b.Height);
+            }
+            return result;
+        }
+
+        Rectangle MonitorFor(Rectangle r)
+        {
+            Rectangle best = Rectangle.Empty;
+            long bestArea = -1;
+            for (int i = 0; i < monitors.Length; i++)
+            {
+                Rectangle inter = Rectangle.Intersect(monitors[i], r);
+                long area = inter.Width > 0 && inter.Height > 0 ? (long)inter.Width * inter.Height : 0;
+                if (area > bestArea)
+                {
+                    bestArea = area;
+                    best = monitors[i];
+                }
+            }
+            if (bestArea <= 0)
+                return MonitorAt(new Point(r.X + r.Width / 2, r.Y + r.Height / 2));
+            return best;
+        }
+
+        Rectangle MonitorAt(Point p)
+        {
+            for (int i = 0; i < monitors.Length; i++)
+            {
+                if (monitors[i].Contains(p))
+                    return monitors[i];
+            }
+            return monitors.Length > 0 ? monitors[0] : ClientRectangle;
+        }
+
+        // ---------- Вспомогательное ----------
 
         int EdgeAt(Point p)
         {
@@ -973,22 +1033,29 @@ namespace LocalShot
 
         void UpdateCursor(Point p)
         {
-            if (!hasSelection || tool != ToolKind.None)
-            {
-                Cursor = Cursors.Cross;
-                return;
-            }
-            int edge = EdgeAt(p);
-            if (edge == 5 || edge == 10)
-                Cursor = Cursors.SizeNWSE;
-            else if (edge == 6 || edge == 9)
-                Cursor = Cursors.SizeNESW;
-            else if (edge == 1 || edge == 2)
-                Cursor = Cursors.SizeWE;
-            else if (edge == 4 || edge == 8)
-                Cursor = Cursors.SizeNS;
+            Cursor next;
+            if (!hasSelection)
+                next = Cursors.Cross;
+            else if (tool != ToolKind.None)
+                next = selection.Contains(p) ? Cursors.Cross : Cursors.Default;
             else
-                Cursor = Cursors.Default;
+            {
+                int edge = EdgeAt(p);
+                if (edge == 5 || edge == 10)
+                    next = Cursors.SizeNWSE;
+                else if (edge == 6 || edge == 9)
+                    next = Cursors.SizeNESW;
+                else if (edge == 1 || edge == 2)
+                    next = Cursors.SizeWE;
+                else if (edge == 4 || edge == 8)
+                    next = Cursors.SizeNS;
+                else if (selection.Contains(p))
+                    next = Cursors.SizeAll;
+                else
+                    next = Cursors.Cross;
+            }
+            if (Cursor != next)
+                Cursor = next;
         }
 
         static Rectangle ResizeRect(Rectangle start, Point p, int mask)
@@ -1008,40 +1075,13 @@ namespace LocalShot
             return RectUtil.FromPoints(new Point(x, y), new Point(right, bottom));
         }
 
+        // Правая/нижняя граница допускается включительно, чтобы можно было выделить экран до последнего пикселя.
         Point ClampClient(Point p)
         {
-            int x = p.X;
-            int y = p.Y;
-            if (x < 0) x = 0;
-            if (y < 0) y = 0;
-            if (x >= ClientSize.Width) x = Math.Max(0, ClientSize.Width - 1);
-            if (y >= ClientSize.Height) y = Math.Max(0, ClientSize.Height - 1);
+            int x = Math.Max(0, Math.Min(ClientSize.Width, p.X));
+            int y = Math.Max(0, Math.Min(ClientSize.Height, p.Y));
             return new Point(x, y);
         }
-
-        [DllImport("user32.dll")]
-        static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
-
-        [DllImport("user32.dll")]
-        static extern IntPtr GetDC(IntPtr hWnd);
-
-        [DllImport("user32.dll")]
-        static extern int ReleaseDC(IntPtr hWnd, IntPtr hdc);
-
-        [DllImport("gdi32.dll")]
-        static extern IntPtr CreateCompatibleDC(IntPtr hdc);
-
-        [DllImport("gdi32.dll")]
-        static extern bool DeleteDC(IntPtr hdc);
-
-        [DllImport("gdi32.dll")]
-        static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
-
-        [DllImport("gdi32.dll")]
-        static extern bool DeleteObject(IntPtr obj);
-
-        [DllImport("gdi32.dll")]
-        static extern bool BitBlt(IntPtr dest, int x, int y, int width, int height, IntPtr src, int srcX, int srcY, int rop);
 
         static ShapeKind ShapeOf(ToolKind kind)
         {
@@ -1051,27 +1091,109 @@ namespace LocalShot
             return ShapeKind.Arrow;
         }
 
-        Button MakeIcon(string file, string tip, float scale, EventHandler click)
+        Button ToolButton(ToolKind kind, string file, string tip, float scale)
+        {
+            Button button = MakeButton(file, tip, scale, delegate { SetTool(kind); });
+            toolButtons[kind] = button;
+            return button;
+        }
+
+        Button MakeButton(string file, string tip, float scale, EventHandler click)
         {
             Button button = new Button();
             button.Text = "";
             button.FlatStyle = FlatStyle.Flat;
             button.UseVisualStyleBackColor = false;
-            button.BackColor = Color.FromArgb(43, 43, 43);
+            button.BackColor = Color.FromArgb(58, 58, 58);
             button.FlatAppearance.BorderSize = 0;
-            button.FlatAppearance.MouseOverBackColor = Color.FromArgb(70, 70, 70);
+            button.FlatAppearance.MouseOverBackColor = Color.FromArgb(80, 80, 80);
             button.FlatAppearance.MouseDownBackColor = Color.FromArgb(110, 110, 110);
             int side = (int)(36 * scale);
             button.Size = new Size(side, side);
             button.Margin = new Padding(2);
             button.TabStop = false;
+            button.Cursor = Cursors.Hand;
             button.ImageAlign = ContentAlignment.MiddleCenter;
-            string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "icons", file);
-            if (File.Exists(path))
-                button.Image = Image.FromFile(path);
+            if (file != null)
+                button.Image = LoadIcon(file);
             tips.SetToolTip(button, tip);
             button.Click += click;
             return button;
         }
+
+        // Иконки вшиты в exe; папка icons рядом — запасной вариант для старых установок.
+        static Image LoadIcon(string file)
+        {
+            try
+            {
+                Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("LocalShot.icons." + file);
+                if (stream == null)
+                {
+                    string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "icons", file);
+                    if (!File.Exists(path))
+                        return null;
+                    stream = new MemoryStream(File.ReadAllBytes(path));
+                }
+                using (stream)
+                using (Image image = Image.FromStream(stream))
+                    return new Bitmap(image);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        static void ForceForeground(IntPtr handle)
+        {
+            IntPtr foreground = GetForegroundWindow();
+            if (foreground == handle)
+                return;
+            uint ignored;
+            uint other = foreground != IntPtr.Zero ? GetWindowThreadProcessId(foreground, out ignored) : 0;
+            uint me = GetCurrentThreadId();
+            bool attached = other != 0 && other != me && AttachThreadInput(me, other, true);
+            try
+            {
+                BringWindowToTop(handle);
+                SetForegroundWindow(handle);
+            }
+            finally
+            {
+                if (attached)
+                    AttachThreadInput(me, other, false);
+            }
+        }
+
+        static readonly IntPtr HwndTopmost = new IntPtr(-1);
+        const uint SwpNoSize = 0x0001;
+        const uint SwpNoMove = 0x0002;
+        const uint SwpNoActivate = 0x0010;
+        const uint SwpShowWindow = 0x0040;
+        const int SrcCopy = 0x00CC0020;
+
+        [DllImport("user32.dll")]
+        static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+        [DllImport("user32.dll")]
+        static extern bool AttachThreadInput(uint attach, uint attachTo, bool on);
+
+        [DllImport("kernel32.dll")]
+        static extern uint GetCurrentThreadId();
+
+        [DllImport("gdi32.dll")]
+        static extern bool BitBlt(IntPtr dest, int x, int y, int width, int height, IntPtr src, int srcX, int srcY, int rop);
     }
 }

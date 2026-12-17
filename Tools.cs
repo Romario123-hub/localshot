@@ -8,10 +8,14 @@ namespace LocalShot
 {
     abstract class Annotation
     {
-        public abstract void Draw(Graphics g, Bitmap source);
+        public abstract void Draw(Graphics g, Snapshot shot);
         public virtual bool IsBigEnough()
         {
             return true;
+        }
+
+        public virtual void Release()
+        {
         }
     }
 
@@ -45,11 +49,11 @@ namespace LocalShot
             return dx * dx + dy * dy >= 16;
         }
 
-        public override void Draw(Graphics g, Bitmap source)
+        public override void Draw(Graphics g, Snapshot shot)
         {
             if (Kind == ShapeKind.Pixel)
             {
-                DrawPixel(g, source, RectUtil.FromPoints(A, B));
+                DrawPixel(g, shot, RectUtil.FromPoints(A, B));
                 return;
             }
 
@@ -76,29 +80,50 @@ namespace LocalShot
             g.SmoothingMode = old;
         }
 
-        static void DrawPixel(Graphics g, Bitmap source, Rectangle area)
+        // Уменьшенная копия области считается один раз и хранится, пока область не изменилась.
+        Bitmap pixelCache;
+        Rectangle pixelArea;
+
+        public override void Release()
         {
-            area = Rectangle.Intersect(area, new Rectangle(0, 0, source.Width, source.Height));
+            if (pixelCache != null)
+            {
+                pixelCache.Dispose();
+                pixelCache = null;
+            }
+        }
+
+        void DrawPixel(Graphics g, Snapshot shot, Rectangle area)
+        {
+            if (shot == null)
+                return;
+            area = Rectangle.Intersect(area, new Rectangle(Point.Empty, shot.Size));
             if (area.Width < 2 || area.Height < 2)
                 return;
-
-            int bw = Math.Max(1, area.Width / 14);
-            int bh = Math.Max(1, area.Height / 14);
-            using (Bitmap small = new Bitmap(bw, bh))
+            if (pixelCache == null || pixelArea != area)
             {
+                Release();
+                Bitmap source = shot.Bitmap;
+                if (source == null)
+                    return;
+                int bw = Math.Max(1, area.Width / 14);
+                int bh = Math.Max(1, area.Height / 14);
+                Bitmap small = new Bitmap(bw, bh);
                 using (Graphics sg = Graphics.FromImage(small))
                 {
                     sg.InterpolationMode = InterpolationMode.HighQualityBilinear;
                     sg.DrawImage(source, new Rectangle(0, 0, bw, bh), area, GraphicsUnit.Pixel);
                 }
-                InterpolationMode old = g.InterpolationMode;
-                PixelOffsetMode oldOffset = g.PixelOffsetMode;
-                g.InterpolationMode = InterpolationMode.NearestNeighbor;
-                g.PixelOffsetMode = PixelOffsetMode.Half;
-                g.DrawImage(small, area);
-                g.InterpolationMode = old;
-                g.PixelOffsetMode = oldOffset;
+                pixelCache = small;
+                pixelArea = area;
             }
+            InterpolationMode old = g.InterpolationMode;
+            PixelOffsetMode oldOffset = g.PixelOffsetMode;
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            g.DrawImage(pixelCache, area);
+            g.InterpolationMode = old;
+            g.PixelOffsetMode = oldOffset;
         }
 
         static void DrawHead(Graphics g, Pen pen, Point from, Point to)
@@ -167,7 +192,7 @@ namespace LocalShot
             return false;
         }
 
-        public override void Draw(Graphics g, Bitmap source)
+        public override void Draw(Graphics g, Snapshot shot)
         {
             if (Points.Count < 2)
                 return;
@@ -197,7 +222,7 @@ namespace LocalShot
             Font = font;
         }
 
-        public override void Draw(Graphics g, Bitmap source)
+        public override void Draw(Graphics g, Snapshot shot)
         {
             if (string.IsNullOrEmpty(Text))
                 return;
@@ -224,7 +249,7 @@ namespace LocalShot
             Font = font;
         }
 
-        public override void Draw(Graphics g, Bitmap source)
+        public override void Draw(Graphics g, Snapshot shot)
         {
             const int radius = 15;
             Rectangle box = new Rectangle(Center.X - radius, Center.Y - radius, radius * 2, radius * 2);
