@@ -1,12 +1,18 @@
 #!/bin/bash
 # Выпустить релиз LocalShot:  tools/release.sh 2.1.0 /путь/к/LocalShot-Setup.exe
-# Создаёт релиз vX.Y.Z в Forgejo с установщиком и описанием из CHANGELOG.md. При публикации
-# Forgejo сам копирует его на GitHub (.forgejo/workflows/github-release.yml, секрет GH_RELEASE_TOKEN).
+# 1) создаёт релиз vX.Y.Z в Forgejo с установщиком и описанием из CHANGELOG.md;
+# 2) на время выпуска раздаёт установщик по случайной ссылке в домашней сети и запускает задание
+#    .forgejo/workflows/github-release.yml, которое копирует релиз на GitHub (секрет GH_RELEASE_TOKEN);
+# 3) ждёт файл на GitHub и закрывает раздачу. Повторный запуск для той же версии доделывает недоделанное.
 set -euo pipefail
 VER="${1:?версия, например 2.1.0}"
 EXE="${2:?путь к LocalShot-Setup.exe}"
-API="http://192.168.0.10:3000/api/v1/repos/personal/localshot"
+FJ="http://192.168.0.10:3000"
+API="$FJ/api/v1/repos/personal/localshot"
+GH_REPO="Romario123-hub/localshot"
 TAG="v$VER"
+ASSET="LocalShot-Setup-$VER.exe"
+PORT=18997
 die() { echo "Ошибка: $*" >&2; exit 1; }
 
 cd "$(dirname "$0")/.."
@@ -21,25 +27,42 @@ git fetch -q origin
 TOKEN=$(grep -m1 '192.168.0.10' ~/.git-credentials | sed -E 's#^https?://[^:]*:([^@]*)@.*#\1#')
 fj() { local method="$1" url="$2"; shift 2
   printf 'header = "Authorization: token %s"\n' "$TOKEN" | curl -sS -K - -X "$method" "$@" "$url"; }
+gh_has_asset() { curl -s "https://api.github.com/repos/$GH_REPO/releases/tags/$TAG" | grep -q "\"name\": \"$ASSET\""; }
 
-fj GET "$API/releases/tags/$TAG" | grep -q '"id"' && die "релиз $TAG в Forgejo уже есть"
+if gh_has_asset; then echo "На GitHub уже есть $TAG с $ASSET — делать нечего."; exit 0; fi
 
-BODY=$(NOTES="$NOTES" TAG="$TAG" VER="$VER" SHA="$(git rev-parse HEAD)" python3 -c 'import json,os
-notes = os.environ["NOTES"].strip() + "\n\n**Установка и обновление:** скачайте `LocalShot-Setup-" + os.environ["VER"] + ".exe` ниже и запустите — новая версия ставится поверх старой.\nWindows может предупредить, что издатель неизвестен (программа не подписана): «Подробнее» → «Выполнить в любом случае»."
+# 1. Релиз в Forgejo
+if fj GET "$API/releases/tags/$TAG" | grep -q '"id"'; then
+  echo "Релиз $TAG в Forgejo уже есть"
+else
+  BODY=$(NOTES="$NOTES" TAG="$TAG" VER="$VER" ASSET="$ASSET" SHA="$(git rev-parse HEAD)" python3 -c 'import json,os
+notes = os.environ["NOTES"].strip() + "\n\n**Установка и обновление:** скачайте `" + os.environ["ASSET"] + "` ниже и запустите — новая версия ставится поверх старой.\nWindows может предупредить, что издатель неизвестен (программа не подписана): «Подробнее» → «Выполнить в любом случае»."
 print(json.dumps({"tag_name": os.environ["TAG"], "target_commitish": os.environ["SHA"], "name": "LocalShot " + os.environ["VER"], "body": notes, "draft": True}))')
-REL=$(fj POST "$API/releases" -H "Content-Type: application/json" --data-binary "$BODY")
-ID=$(echo "$REL" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))')
-[ -n "$ID" ] || die "Forgejo не создал релиз: $(echo "$REL" | head -c 400)"
+  REL=$(fj POST "$API/releases" -H "Content-Type: application/json" --data-binary "$BODY")
+  ID=$(echo "$REL" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))')
+  [ -n "$ID" ] || die "Forgejo не создал релиз: $(echo "$REL" | head -c 400)"
+  fj POST "$API/releases/$ID/assets?name=$ASSET" -F "attachment=@$EXE" | grep -q '"uuid"' \
+    || die "установщик не загрузился (черновик релиза $ID остался в Forgejo)"
+  fj PATCH "$API/releases/$ID" -H "Content-Type: application/json" --data '{"draft": false}' >/dev/null
+  echo "Релиз в Forgejo: $FJ/personal/localshot/releases/tag/$TAG"
+fi
 
-fj POST "$API/releases/$ID/assets?name=LocalShot-Setup-$VER.exe" -F "attachment=@$EXE" | grep -q '"uuid"' \
-  || die "установщик не загрузился (черновик релиза $ID остался в Forgejo)"
-# Тот же файл — в пакет localshot: из него его берёт задание, копирующее релиз на GitHub
-# (вложения релиза токену задания недоступны). 201 — загружен, 409 — уже был.
-PKG="http://192.168.0.10:3000/api/packages/personal/generic/localshot/$VER/LocalShot-Setup-$VER.exe"
-code=$(printf 'header = "Authorization: token %s"\n' "$TOKEN" | curl -sS -K - -o /dev/null -w '%{http_code}' -X PUT --upload-file "$EXE" "$PKG")
-case "$code" in 201|409) ;; *) die "файл не загрузился в пакет localshot (HTTP $code)";; esac
-fj POST "http://192.168.0.10:3000/api/v1/packages/personal/generic/localshot/-/link/localshot" >/dev/null || true
-fj PATCH "$API/releases/$ID" -H "Content-Type: application/json" --data '{"draft": false}' >/dev/null
-echo "Опубликовано в Forgejo: http://192.168.0.10:3000/personal/localshot/releases/tag/$TAG"
-echo "Копия на GitHub появится через ~1 мин: https://github.com/Romario123-hub/localshot/releases/tag/$TAG"
-echo "Ход задания: http://192.168.0.10:3000/personal/localshot/actions"
+# 2. Временная раздача установщика и запуск задания
+SERVE=$(mktemp -d); KEY=$(openssl rand -hex 16)
+mkdir -p "$SERVE/$KEY"; cp "$EXE" "$SERVE/$KEY/$ASSET"; chmod -R go+rX "$SERVE"
+( cd "$SERVE" && exec timeout 600 python3 -m http.server "$PORT" --bind 192.168.0.10 >/dev/null 2>&1 ) &
+SRV=$!
+trap 'kill $SRV 2>/dev/null || true; rm -rf "$SERVE"' EXIT
+sleep 1
+INPUTS=$(TAG="$TAG" URL="http://192.168.0.10:$PORT/$KEY/$ASSET" python3 -c 'import json,os; print(json.dumps({"ref":"main","inputs":{"tag":os.environ["TAG"],"file_url":os.environ["URL"]}}))')
+code=$(printf 'header = "Authorization: token %s"\n' "$TOKEN" | curl -sS -K - -o /dev/null -w '%{http_code}' -X POST \
+  -H "Content-Type: application/json" --data "$INPUTS" "$API/actions/workflows/github-release.yml/dispatches")
+[ "$code" = 204 ] || die "задание не запустилось (HTTP $code)"
+
+# 3. Ждём файл на GitHub
+echo -n "Копирую на GitHub"
+for i in $(seq 1 60); do
+  if gh_has_asset; then echo " — готово"; echo "https://github.com/$GH_REPO/releases/tag/$TAG"; exit 0; fi
+  echo -n "."; sleep 5
+done
+echo; die "за 5 минут релиз на GitHub не появился — журнал: $FJ/personal/localshot/actions"

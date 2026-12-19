@@ -1,16 +1,17 @@
-# Опубликованный в Forgejo релиз копируется на GitHub (вместе с файлами).
-# Токен GitHub — секрет репозитория GH_RELEASE_TOKEN (Настройки → Действия → Секреты):
-# fine-grained, доступ к Romario123-hub/localshot, Contents: Read and write.
-# Повторить для уже выпущенной версии: Действия → «Релиз на GitHub» → Запустить, указать метку (v2.0.0).
-# Запуск безопасно повторять: существующий релиз не трогается, догружаются только недостающие файлы.
+# Копирует релиз из Forgejo на GitHub. Запускается скриптом tools/release.sh (workflow_dispatch):
+# он передаёт метку и временную ссылку на установщик в домашней сети — вложения релиза
+# токену задания Forgejo недоступны. Токен GitHub — секрет репозитория GH_RELEASE_TOKEN
+# (Настройки → Действия → Секреты): fine-grained, Contents: Read and write.
+# Повторный запуск безопасен: готовый релиз не трогается, догружаются только недостающие файлы.
 name: Релиз на GitHub
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
         description: Метка релиза, например v2.0.0
+        required: true
+      file_url:
+        description: Временная ссылка на установщик (её даёт tools/release.sh)
         required: true
 
 jobs:
@@ -24,17 +25,15 @@ jobs:
           GH_REPO: Romario123-hub/localshot
           # Внутреннее имя forgejo из контейнеров заданий не видно — ходим по адресу в сети.
           FJ_URL: http://192.168.0.10:3000
-          INPUT_TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag }}
+          FILE_URL: ${{ inputs.file_url }}
         shell: python3 {0}
         run: |
           import json, os, sys, urllib.error, urllib.parse, urllib.request
 
           if not os.environ.get("GH_TOKEN"):
               sys.exit("Нет секрета GH_RELEASE_TOKEN (Настройки репозитория → Действия → Секреты)")
-          event = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
-          tag = os.environ.get("INPUT_TAG") or event.get("release", {}).get("tag_name")
-          if not tag:
-              sys.exit("Не понятно, какой релиз копировать")
+          tag, file_url = os.environ["TAG"], os.environ["FILE_URL"]
           fj_api = os.environ["FJ_URL"] + "/api/v1/repos/" + os.environ["GITHUB_REPOSITORY"]
           gh_repo = os.environ["GH_REPO"]
           fj = {"Authorization": "token " + os.environ["FJ_TOKEN"]}
@@ -46,34 +45,10 @@ jobs:
               with urllib.request.urlopen(req, timeout=300) as r:
                   return r.read()
 
-          import base64
-
-          def download(url):
-              # Пробуем по очереди способы передать токен задания.
-              t = os.environ["FJ_TOKEN"]
-              variants = ["Basic " + base64.b64encode((t + ":x-oauth-basic").encode()).decode(),
-                          "Basic " + base64.b64encode(("x:" + t).encode()).decode(),
-                          "token " + t]
-              last = None
-              for auth in variants:
-                  try:
-                      return call(url, headers={"Authorization": auth})
-                  except urllib.error.HTTPError as e:
-                      last = e
-              raise last
-
-          print("Токен задания Forgejo:", "есть" if os.environ.get("FJ_TOKEN") else "ПУСТО", len(os.environ.get("FJ_TOKEN", "")))
-          try:
-              rel = json.loads(call(f"{fj_api}/releases/tags/{urllib.parse.quote(tag)}", headers=fj))
-          except urllib.error.HTTPError as e:
-              sys.exit(f"Forgejo не отдал релиз {tag}: HTTP {e.code} {e.read()[:300]!r}")
-          files = []
-          for asset in rel.get("assets", []):
-              # Вложения релиза токен задания скачать не может — тот же файл лежит в пакете localshot.
-              owner = os.environ["GITHUB_REPOSITORY"].split("/")[0]
-              url = f'{os.environ["FJ_URL"]}/api/packages/{owner}/generic/localshot/{tag.lstrip("v")}/{urllib.parse.quote(asset["name"])}'
-              files.append((asset["name"], download(url)))
-              print("Скачан из Forgejo:", asset["name"], len(files[-1][1]), "байт")
+          rel = json.loads(call(f"{fj_api}/releases/tags/{urllib.parse.quote(tag)}", headers=fj))
+          name = urllib.parse.unquote(file_url.rsplit("/", 1)[-1])
+          data = call(file_url)
+          print("Скачан установщик:", name, len(data), "байт")
 
           try:
               target = json.loads(call(f"https://api.github.com/repos/{gh_repo}/releases/tags/{tag}", headers=gh))
@@ -90,11 +65,9 @@ jobs:
                                        json.dumps(payload).encode(), {**gh, "Content-Type": "application/json"}))
               print("Создан релиз:", target["html_url"])
 
-          have = {a["name"] for a in target.get("assets", [])}
-          for name, data in files:
-              if name in have:
-                  print("Уже на GitHub:", name)
-                  continue
+          if name in {a["name"] for a in target.get("assets", [])}:
+              print("Файл уже на GitHub:", name)
+          else:
               call(f"https://uploads.github.com/repos/{gh_repo}/releases/{target['id']}/assets?name={urllib.parse.quote(name)}",
                    "POST", data, {**gh, "Content-Type": "application/octet-stream"})
               print("Загружен на GitHub:", name)
