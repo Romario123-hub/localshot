@@ -13,7 +13,7 @@ try {
     $common = @('/nologo', '/optimize+', '/codepage:65001', '/target:winexe', '/platform:anycpu',
         '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll')
 
-    $icons = Get-ChildItem icons\*.png | Where-Object { $_.Name -ne 'toolbar-stitch.png' } |
+    $icons = Get-ChildItem icons\*.png |
         ForEach-Object { "/resource:icons\$($_.Name),LocalShot.icons.$($_.Name)" }
     & $csc @common /out:dist\LocalShot.exe /win32manifest:app.manifest @icons `
         Program.cs KeyboardHook.cs CaptureOverlay.cs Snapshot.cs Tools.cs ClipboardImage.cs Admin.cs MachineSettings.cs
