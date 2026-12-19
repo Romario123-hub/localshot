@@ -649,7 +649,11 @@ namespace LocalShot
                 x = monitor.Left + 4;
             if (x + w > monitor.Right)
                 x = monitor.Right - w - 4;
-            return new Rectangle(x, y, w, h);
+            Rectangle box = new Rectangle(x, y, w, h);
+            // Панель кнопок встала над рамкой — подпись уходит внутрь, чтобы её не закрыло.
+            if (bar.Visible && box.IntersectsWith(bar.Bounds))
+                box.Y = Math.Max(region.Top + 4, monitor.Top + 4);
+            return box;
         }
 
         static Point[] Corners(Rectangle r)
@@ -971,6 +975,7 @@ namespace LocalShot
             bar.Location = location;
             bar.Visible = true;
             bar.BringToFront();
+            Repaint(Decorated(selection));
         }
 
         static int Clamp(int value, int min, int max)
