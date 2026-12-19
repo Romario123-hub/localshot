@@ -55,6 +55,7 @@ namespace LocalShot
         Rectangle startSelection;
         Rectangle prevLive;
         Point dragStart;
+        Point barAnchor;
         DragKind dragKind;
         int resizeMask;
         int nextStep = 1;
@@ -510,6 +511,7 @@ namespace LocalShot
             if (!dragging || e.Button != MouseButtons.Left)
                 return;
             dragging = false;
+            barAnchor = ClampClient(e.Location);
             if (dragKind == DragKind.Select)
             {
                 Rectangle r = RectUtil.Clamp(RectUtil.FromPoints(dragStart, ClampClient(e.Location)), ClientSize);
@@ -910,8 +912,9 @@ namespace LocalShot
                 pair.Value.BackColor = pair.Key == tool ? Color.FromArgb(196, 69, 54) : Color.FromArgb(58, 58, 58);
         }
 
-        // Панель кладётся снаружи выделения, только если целиком помещается на том же мониторе.
-        // Иначе (выделен весь экран или почти весь) — внутрь, в правый нижний угол видимой части.
+        // Панель встаёт у того угла выделения, где отпустили мышь: протянули вправо-вниз — под рамкой справа,
+        // влево-вверх — над рамкой слева. Снаружи — только если целиком помещается на том же мониторе;
+        // иначе (выделен весь экран или почти весь) — внутрь, рядом с курсором.
         void PositionBar()
         {
             if (!hasSelection)
@@ -922,14 +925,20 @@ namespace LocalShot
             Size size = bar.PreferredSize;
             Rectangle monitor = MonitorFor(selection);
             Rectangle sel = selection;
+            Point a = RectUtil.ClampPoint(barAnchor, sel);
+            bool right = a.X * 2 >= sel.Left + sel.Right;
+            bool bottom = a.Y * 2 >= sel.Top + sel.Bottom;
 
-            Point[] outside = new Point[]
-            {
-                new Point(sel.Right - size.Width, sel.Bottom + Gap),
-                new Point(sel.Right - size.Width, sel.Top - size.Height - Gap),
-                new Point(sel.Right + Gap, sel.Bottom - size.Height),
-                new Point(sel.Left - size.Width - Gap, sel.Bottom - size.Height)
-            };
+            int alongX = right ? a.X - size.Width : a.X;
+            int alongY = bottom ? a.Y - size.Height : a.Y;
+            Point below = new Point(alongX, sel.Bottom + Gap);
+            Point above = new Point(alongX, sel.Top - size.Height - Gap);
+            Point rightSide = new Point(sel.Right + Gap, alongY);
+            Point leftSide = new Point(sel.Left - size.Width - Gap, alongY);
+            Point[] outside = bottom
+                ? new Point[] { below, above, right ? rightSide : leftSide, right ? leftSide : rightSide }
+                : new Point[] { above, below, right ? rightSide : leftSide, right ? leftSide : rightSide };
+
             for (int i = 0; i < outside.Length; i++)
             {
                 Point spot = outside[i];
@@ -948,8 +957,8 @@ namespace LocalShot
             Rectangle visible = Rectangle.Intersect(sel, monitor);
             if (visible.Width <= 0 || visible.Height <= 0)
                 visible = monitor;
-            int x = visible.Right - size.Width - Gap * 2;
-            int y = visible.Bottom - size.Height - Gap * 2;
+            int x = right ? a.X - size.Width - Gap * 2 : a.X + Gap * 2;
+            int y = bottom ? a.Y - size.Height - Gap * 2 : a.Y + Gap * 2;
             x = Clamp(x, visible.Left + Gap, visible.Right - size.Width - Gap);
             y = Clamp(y, visible.Top + Gap, visible.Bottom - size.Height - Gap);
             x = Clamp(x, monitor.Left, monitor.Right - size.Width);
