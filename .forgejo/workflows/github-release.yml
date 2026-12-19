@@ -20,7 +20,7 @@ jobs:
       - name: Скопировать релиз на GitHub
         env:
           GH_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
-          FJ_TOKEN: ${{ github.token }}
+          FJ_TOKEN: ${{ secrets.FORGEJO_TOKEN || secrets.GITHUB_TOKEN || github.token }}
           GH_REPO: Romario123-hub/localshot
           # Внутреннее имя forgejo из контейнеров заданий не видно — ходим по адресу в сети.
           FJ_URL: http://192.168.0.10:3000
@@ -46,7 +46,11 @@ jobs:
               with urllib.request.urlopen(req, timeout=300) as r:
                   return r.read()
 
-          rel = json.loads(call(f"{fj_api}/releases/tags/{urllib.parse.quote(tag)}", headers=fj))
+          print("Токен задания Forgejo:", "есть" if os.environ.get("FJ_TOKEN") else "ПУСТО", len(os.environ.get("FJ_TOKEN", "")))
+          try:
+              rel = json.loads(call(f"{fj_api}/releases/tags/{urllib.parse.quote(tag)}", headers=fj))
+          except urllib.error.HTTPError as e:
+              sys.exit(f"Forgejo не отдал релиз {tag}: HTTP {e.code} {e.read()[:300]!r}")
           files = []
           for asset in rel.get("assets", []):
               path = urllib.parse.urlparse(asset["browser_download_url"]).path
