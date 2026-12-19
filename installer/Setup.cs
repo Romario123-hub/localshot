@@ -62,7 +62,7 @@ namespace LocalShot
                     uninstall.SetValue("UninstallString", remove);
                     uninstall.SetValue("DisplayIcon", Path.Combine(dir, "LocalShot.exe"));
                     uninstall.SetValue("Publisher", "LocalShot");
-                    uninstall.SetValue("DisplayVersion", "2.0");
+                    uninstall.SetValue("DisplayVersion", FileVersionInfo.GetVersionInfo(exe).FileVersion);
                     uninstall.SetValue("NoModify", 1, RegistryValueKind.DWord);
                     uninstall.SetValue("NoRepair", 1, RegistryValueKind.DWord);
                 }

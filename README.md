@@ -32,16 +32,28 @@ Alt+Print Screen, Ctrl+Print Screen и Win+Print Screen остаются за Wi
 
 ## Установка
 
-1. Скачайте репозиторий (**Code → Download ZIP**) и распакуйте.
-2. Правой кнопкой по `build.ps1` → **Выполнить с помощью PowerShell** (или в PowerShell:
-   `powershell -ExecutionPolicy Bypass -File build.ps1`). Visual Studio не нужна.
-3. Запустите `dist\LocalShot-Setup.exe` и согласитесь на права администратора.
+1. Откройте [последний релиз](https://github.com/Romario123-hub/localshot/releases/latest) и скачайте
+   `LocalShot-Setup-….exe`.
+2. Запустите и согласитесь на права администратора. Программа не подписана, поэтому Windows может показать
+   «Система Windows защитила ваш компьютер» — нажмите «Подробнее» → «Выполнить в любом случае».
+
+**Обновление** — то же самое: скачайте новый установщик и запустите. Он закроет старую версию и поставит новую
+поверх, настройки и снимки остаются. Что поменялось — в [CHANGELOG.md](CHANGELOG.md) и на странице релиза.
 
 Программа ставится в `C:\Program Files\LocalShot` и запускается вместе с Windows через планировщик
 заданий (с правами администратора, но без окна UAC при каждом входе). Удаление — пункт в меню значка в трее
 или «Приложения» в параметрах Windows.
 
-Обновить уже установленную версию из исходников: `build.ps1 -Install` в PowerShell от администратора.
+### Собрать самому
+
+Visual Studio не нужна — хватает компилятора, который есть в Windows:
+`powershell -ExecutionPolicy Bypass -File build.ps1` → `dist\LocalShot-Setup.exe`.
+С ключом `-Install` (PowerShell от администратора) сразу ставит поверх установленной версии.
+
+### Выпуск новой версии (для автора)
+
+Поднять версию в `Program.cs` (`AssemblyVersion`/`AssemblyFileVersion`), добавить раздел в `CHANGELOG.md`,
+закоммитить и отправить, собрать `build.ps1` и запустить `tools/release.sh X.Y.Z dist/LocalShot-Setup.exe`.
 
 ## Если что-то не так
 
