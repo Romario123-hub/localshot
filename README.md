@@ -54,6 +54,7 @@ Visual Studio не нужна — хватает компилятора, кот�
 
 Поднять версию в `Program.cs` (`AssemblyVersion`/`AssemblyFileVersion`), добавить раздел в `CHANGELOG.md`,
 закоммитить и отправить, собрать `build.ps1` и запустить `tools/release.sh X.Y.Z dist/LocalShot-Setup.exe`.
+Релиз создаётся в Forgejo, на GitHub его копирует `.forgejo/workflows/github-release.yml` (секрет `GH_RELEASE_TOKEN`).
 
 ## Если что-то не так
 

@@ -1,0 +1,63 @@
+# Опубликованный в Forgejo релиз копируется на GitHub (вместе с файлами).
+# Токен GitHub — секрет репозитория GH_RELEASE_TOKEN (Настройки → Действия → Секреты):
+# fine-grained, доступ к Romario123-hub/localshot, Contents: Read and write.
+name: Релиз на GitHub
+on:
+  release:
+    types: [published]
+
+jobs:
+  github:
+    runs-on: docker
+    steps:
+      - name: Скопировать релиз на GitHub
+        env:
+          GH_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
+          FJ_TOKEN: ${{ github.token }}
+          GH_REPO: Romario123-hub/localshot
+        shell: python3 {0}
+        run: |
+          import json, os, sys, urllib.error, urllib.parse, urllib.request
+
+          if not os.environ.get("GH_TOKEN"):
+              sys.exit("Нет секрета GH_RELEASE_TOKEN (Настройки репозитория → Действия → Секреты)")
+          event = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
+          rel = event["release"]
+          tag = rel["tag_name"]
+          server = os.environ["GITHUB_SERVER_URL"].rstrip("/")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          gh_repo = os.environ["GH_REPO"]
+          fj = {"Authorization": "token " + os.environ["FJ_TOKEN"]}
+          gh = {"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                "Accept": "application/vnd.github+json", "User-Agent": "forgejo-release-copy"}
+
+          def call(url, method="GET", data=None, headers=None):
+              req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+              with urllib.request.urlopen(req, timeout=300) as r:
+                  return r.read()
+
+          try:
+              old = json.loads(call(f"https://api.github.com/repos/{gh_repo}/releases/tags/{tag}", headers=gh))
+              sys.exit(f"Релиз {tag} на GitHub уже есть: {old['html_url']}")
+          except urllib.error.HTTPError as e:
+              if e.code != 404:
+                  raise
+
+          payload = {"tag_name": tag, "name": rel.get("name") or tag, "body": rel.get("body") or "",
+                     "draft": False, "prerelease": bool(rel.get("prerelease"))}
+          sha = os.environ.get("GITHUB_SHA")
+          if sha:
+              payload["target_commitish"] = sha
+          created = json.loads(call(f"https://api.github.com/repos/{gh_repo}/releases", "POST",
+                                    json.dumps(payload).encode(), {**gh, "Content-Type": "application/json"}))
+          print("Создан релиз:", created["html_url"])
+
+          assets = json.loads(call(f"{server}/api/v1/repos/{repo}/releases/{rel['id']}/assets", headers=fj))
+          for asset in assets:
+              # Ссылка в API указывает на внешний адрес Forgejo — качаем через адрес, видный из задания.
+              path = urllib.parse.urlparse(asset["browser_download_url"]).path
+              data = call(server + path, headers=fj)
+              name = urllib.parse.quote(asset["name"])
+              call(f"https://uploads.github.com/repos/{gh_repo}/releases/{created['id']}/assets?name={name}",
+                   "POST", data, {**gh, "Content-Type": "application/octet-stream"})
+              print("Загружен файл:", asset["name"], len(data), "байт")
