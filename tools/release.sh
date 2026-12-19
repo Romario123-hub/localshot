@@ -33,6 +33,12 @@ ID=$(echo "$REL" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("
 
 fj POST "$API/releases/$ID/assets?name=LocalShot-Setup-$VER.exe" -F "attachment=@$EXE" | grep -q '"uuid"' \
   || die "установщик не загрузился (черновик релиза $ID остался в Forgejo)"
+# Тот же файл — в пакет localshot: из него его берёт задание, копирующее релиз на GitHub
+# (вложения релиза токену задания недоступны). 201 — загружен, 409 — уже был.
+PKG="http://192.168.0.10:3000/api/packages/personal/generic/localshot/$VER/LocalShot-Setup-$VER.exe"
+code=$(printf 'header = "Authorization: token %s"\n' "$TOKEN" | curl -sS -K - -o /dev/null -w '%{http_code}' -X PUT --upload-file "$EXE" "$PKG")
+case "$code" in 201|409) ;; *) die "файл не загрузился в пакет localshot (HTTP $code)";; esac
+fj POST "http://192.168.0.10:3000/api/v1/packages/personal/generic/localshot/-/link/localshot" >/dev/null || true
 fj PATCH "$API/releases/$ID" -H "Content-Type: application/json" --data '{"draft": false}' >/dev/null
 echo "Опубликовано в Forgejo: http://192.168.0.10:3000/personal/localshot/releases/tag/$TAG"
 echo "Копия на GitHub появится через ~1 мин: https://github.com/Romario123-hub/localshot/releases/tag/$TAG"

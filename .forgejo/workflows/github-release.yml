@@ -49,7 +49,7 @@ jobs:
           import base64
 
           def download(url):
-              # Страница загрузки не принимает токен задания в заголовке «token», а Basic — принимает.
+              # Пробуем по очереди способы передать токен задания.
               t = os.environ["FJ_TOKEN"]
               variants = ["Basic " + base64.b64encode((t + ":x-oauth-basic").encode()).decode(),
                           "Basic " + base64.b64encode(("x:" + t).encode()).decode(),
@@ -69,8 +69,10 @@ jobs:
               sys.exit(f"Forgejo не отдал релиз {tag}: HTTP {e.code} {e.read()[:300]!r}")
           files = []
           for asset in rel.get("assets", []):
-              path = urllib.parse.urlparse(asset["browser_download_url"]).path
-              files.append((asset["name"], download(os.environ["FJ_URL"] + path)))
+              # Вложения релиза токен задания скачать не может — тот же файл лежит в пакете localshot.
+              owner = os.environ["GITHUB_REPOSITORY"].split("/")[0]
+              url = f'{os.environ["FJ_URL"]}/api/packages/{owner}/generic/localshot/{tag.lstrip("v")}/{urllib.parse.quote(asset["name"])}'
+              files.append((asset["name"], download(url)))
               print("Скачан из Forgejo:", asset["name"], len(files[-1][1]), "байт")
 
           try:
