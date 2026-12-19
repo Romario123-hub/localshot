@@ -46,6 +46,22 @@ jobs:
               with urllib.request.urlopen(req, timeout=300) as r:
                   return r.read()
 
+          import base64
+
+          def download(url):
+              # Страница загрузки не принимает токен задания в заголовке «token», а Basic — принимает.
+              t = os.environ["FJ_TOKEN"]
+              variants = ["Basic " + base64.b64encode((t + ":x-oauth-basic").encode()).decode(),
+                          "Basic " + base64.b64encode(("x:" + t).encode()).decode(),
+                          "token " + t]
+              last = None
+              for auth in variants:
+                  try:
+                      return call(url, headers={"Authorization": auth})
+                  except urllib.error.HTTPError as e:
+                      last = e
+              raise last
+
           print("Токен задания Forgejo:", "есть" if os.environ.get("FJ_TOKEN") else "ПУСТО", len(os.environ.get("FJ_TOKEN", "")))
           try:
               rel = json.loads(call(f"{fj_api}/releases/tags/{urllib.parse.quote(tag)}", headers=fj))
@@ -54,7 +70,7 @@ jobs:
           files = []
           for asset in rel.get("assets", []):
               path = urllib.parse.urlparse(asset["browser_download_url"]).path
-              files.append((asset["name"], call(os.environ["FJ_URL"] + path, headers=fj)))
+              files.append((asset["name"], download(os.environ["FJ_URL"] + path)))
               print("Скачан из Forgejo:", asset["name"], len(files[-1][1]), "байт")
 
           try:
