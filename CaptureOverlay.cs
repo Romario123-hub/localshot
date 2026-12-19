@@ -917,8 +917,8 @@ namespace LocalShot
         }
 
         // Панель встаёт у того угла выделения, где отпустили мышь: протянули вправо-вниз — под рамкой справа,
-        // влево-вверх — над рамкой слева. Снаружи — только если целиком помещается на том же мониторе;
-        // иначе (выделен весь экран или почти весь) — внутрь, рядом с курсором.
+        // влево-вверх — над рамкой слева, иначе сбоку у того же угла. Если снаружи у курсора не помещается
+        // (рамка упёрлась в край экрана, выделен весь экран) — внутрь, рядом с курсором.
         void PositionBar()
         {
             if (!hasSelection)
@@ -939,14 +939,13 @@ namespace LocalShot
             Point above = new Point(alongX, sel.Top - size.Height - Gap);
             Point rightSide = new Point(sel.Right + Gap, alongY);
             Point leftSide = new Point(sel.Left - size.Width - Gap, alongY);
-            Point[] outside = bottom
-                ? new Point[] { below, above, right ? rightSide : leftSide, right ? leftSide : rightSide }
-                : new Point[] { above, below, right ? rightSide : leftSide, right ? leftSide : rightSide };
+            // Только стороны у курсора: на противоположный конец рамки панель больше не уходит.
+            Point[] outside = new Point[] { bottom ? below : above, right ? rightSide : leftSide };
 
             for (int i = 0; i < outside.Length; i++)
             {
                 Point spot = outside[i];
-                if (i < 2)
+                if (i == 0)
                     spot.X = Clamp(spot.X, monitor.Left + Gap, monitor.Right - size.Width - Gap);
                 else
                     spot.Y = Clamp(spot.Y, monitor.Top + Gap, monitor.Bottom - size.Height - Gap);
